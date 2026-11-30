@@ -119,7 +119,7 @@ sub wait_for_pid {
     my ($pid, $timeout) = @_;
     for (1 .. $timeout) {
         my $r = waitpid($pid, WNOHANG);
-        return ($? >> 8) if $r == $pid;
+        return (($? & 127) ? 128 + ($? & 127) : ($? >> 8)) if $r == $pid;
         sleep(1);
     }
     return undef;
@@ -277,7 +277,7 @@ for (;;) {
     }
     sleep(1);
 }
-my $scs_rc = $timed_out ? 'timed out' : ($? >> 8);
+my $scs_rc = $timed_out ? q(timed out) : (($? & 127) ? 128 + ($? & 127) : ($? >> 8));
 
 diag("sampled the peer slot's retained WAL $samples time(s); " .
      "max observed: $max_retained_bytes byte(s)");

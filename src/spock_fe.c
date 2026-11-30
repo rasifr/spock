@@ -41,7 +41,7 @@ int
 find_other_exec_version(const char *argv0, const char *target,
 						uint32 *version, char *retpath)
 {
-	char		cmd[MAXPGPATH];
+	char		cmd[4 * MAXPGPATH + 32];	/* retpath, every quote escaped */
 	char		cmd_output[1024];
 	FILE	   *output;
 	int			pre_dot = 0,

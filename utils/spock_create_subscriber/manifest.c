@@ -545,7 +545,6 @@ read_manifest(const char *manifest_path, BidirectionalState *state,
 	lex = makeJsonLexContextCstringLen(content, st.st_size, PG_UTF8, true);
 #endif
 	result = pg_parse_json(lex, &sem);
-	pg_free(content);
 	pg_free(pstate.cur_field);
 
 	if (result != JSON_SUCCESS)
@@ -557,8 +556,9 @@ read_manifest(const char *manifest_path, BidirectionalState *state,
 		 */
 #if PG_VERSION_NUM >= 170000
 		/*
-		 * The detail string can point into the lexer's own buffer, so report
-		 * it before the lexer is freed (die() does not return).
+		 * The detail string can point into the lexer's own state and into the
+		 * manifest text, so report it before either is freed (die() does not
+		 * return).
 		 */
 		die(_("manifest file \"%s\" is malformed: %s"), manifest_path,
 			json_errdetail(result, lex));
@@ -570,6 +570,7 @@ read_manifest(const char *manifest_path, BidirectionalState *state,
 #if PG_VERSION_NUM >= 170000
 	freeJsonLexContext(lex);
 #endif
+	pg_free(content);
 
 	if (!*subscriber_name_out || !*dbname_out || !*source_dsn_out)
 		die(_("manifest file \"%s\" is malformed or missing required fields"),

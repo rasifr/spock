@@ -109,6 +109,9 @@ sub spawn_background {
 # waitpid() after TERM can block for as long as the backup takes to finish.
 sub terminate_child {
     my ($pid) = @_;
+
+    # kill(sig, 0) signals this process's own group, which must never happen
+    return unless defined $pid && $pid > 0;
     kill('TERM', -$pid);
     for (1 .. 30) {
         return if waitpid($pid, WNOHANG) == $pid;
@@ -123,7 +126,7 @@ sub wait_for_pid {
     my ($pid, $timeout) = @_;
     for (1 .. $timeout) {
         my $r = waitpid($pid, WNOHANG);
-        return ($? >> 8) if $r == $pid;
+        return (($? & 127) ? 128 + ($? & 127) : ($? >> 8)) if $r == $pid;
         sleep(1);
     }
     return undef;
@@ -295,7 +298,7 @@ my $scs_pid = spawn_background($scs_log,
 sub abort_run {
     my ($msg) = @_;
     terminate_child($scs_pid);
-    eval { stop_writer(); 1 };
+    eval { stop_writer(); 1 } if defined $writer_pid;
     system_maybe($SCS_BIN, '--bidirectional', '--cleanup', '--force',
                  '--pgdata', $n3_datadir);
     BAIL_OUT($msg);

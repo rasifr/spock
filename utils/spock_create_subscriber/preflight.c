@@ -94,7 +94,7 @@ compute_repset_fingerprints(PGconn *conn, Oid node_id, const char *selected_filt
 
 		for (j = 0; j < PQntuples(tres); j++)
 		{
-			const char *qualified_table = PQgetvalue(tres, j, 0);
+			char	   *qualified_table = pg_strdup(PQgetvalue(tres, j, 0));
 			PGresult   *cres;
 			PQExpBuffer schema_query = createPQExpBuffer();
 			int			k;
@@ -164,6 +164,7 @@ compute_repset_fingerprints(PGconn *conn, Oid node_id, const char *selected_filt
 								  PQgetvalue(cres, k, 6));
 			appendPQExpBufferStr(fp, ");");
 			PQclear(cres);
+			pg_free(qualified_table);
 		}
 		PQclear(tres);
 
@@ -275,7 +276,21 @@ get_source_mesh_replication_sets(PGconn *conn)
 
 	list = createPQExpBuffer();
 	for (i = 0; i < PQntuples(res); i++)
+	{
+		/*
+		 * the list is passed on comma-separated, so a comma cannot be told
+		 * apart
+		 */
+		if (strchr(PQgetvalue(res, i, 0), ',') != NULL)
+		{
+			char	   *name = pg_strdup(PQgetvalue(res, i, 0));
+
+			PQclear(res);
+			die(_("replication set \"%s\" has a comma in its name, which "
+				  "--bidirectional does not support\n"), name);
+		}
 		appendPQExpBuffer(list, "%s%s", i > 0 ? "," : "", PQgetvalue(res, i, 0));
+	}
 	PQclear(res);
 
 	result = pg_strdup(list->data);
@@ -584,14 +599,17 @@ check_single_spock_database(PGconn *conn, const char *base_prov_connstr,
 
 	for (i = 0; i < PQntuples(res); i++)
 	{
-		char	   *dbname = PQgetvalue(res, i, 0);
+		char	   *dbname = pg_strdup(PQgetvalue(res, i, 0));
 		char	   *db_connstr;
 		PGconn	   *db_conn;
 		PGresult   *ext_res;
 		PGresult   *node_res;
 
 		if (strcmp(dbname, current_dbname) == 0)
+		{
+			pg_free(dbname);
 			continue;
+		}
 
 		db_connstr = get_connstr((char *) base_prov_connstr, dbname);
 		db_conn = PQconnectdb(db_connstr);
@@ -644,6 +662,7 @@ check_single_spock_database(PGconn *conn, const char *base_prov_connstr,
 		}
 		PQclear(ext_res);
 		PQfinish(db_conn);
+		pg_free(dbname);
 	}
 	PQclear(res);
 

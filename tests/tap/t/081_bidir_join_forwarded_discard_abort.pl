@@ -152,7 +152,7 @@ sub wait_for_pid {
     my ($pid, $timeout) = @_;
     for (1 .. $timeout) {
         my $r = waitpid($pid, WNOHANG);
-        return ($? >> 8) if $r == $pid;
+        return (($? & 127) ? 128 + ($? & 127) : ($? >> 8)) if $r == $pid;
         sleep(1);
     }
     return undef;
@@ -200,6 +200,11 @@ pass('peer test table created');
 
 ok(wait_for_zero_lag(1, 60), 'replication drained before starting the join')
     or BAIL_OUT('n1->n2 replication never drained after setup; cannot proceed');
+
+# The CREATE TABLE above travels n2 -> n1 through a slot on n2; the join's
+# replication-set comparison fails if n1 has not applied it yet.
+ok(wait_for_zero_lag(2, 60), "n2's outbound replication drained before starting the join")
+    or BAIL_OUT('n2->n1 replication never drained after setup; cannot proceed');
 
 # =============================================================================
 # TEST: start --bidirectional, arm the forwarded-apply injection point on

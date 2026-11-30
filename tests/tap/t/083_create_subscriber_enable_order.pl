@@ -366,6 +366,7 @@ remove_tree($n2_datadir);
         open(STDOUT, '>&', $fh) or die $!;
         open(STDERR, '>&', $fh) or die $!;
         $ENV{SPOCK_CREATE_SUBSCRIBER_TEST_PAUSE_BEFORE} = 'restore_point';
+        setpgrp(0, 0);    # own process group, so the END cleanup reaches its children
         exec($SCS_BIN, '-v',
              '--pgdata',          $n2_datadir,
              '--subscriber-name', 'n2',
@@ -398,7 +399,7 @@ remove_tree($n2_datadir);
     my $p2rc;
     for (1 .. 180) {
         my $r = waitpid($p2pid, WNOHANG);
-        if ($r == $p2pid) { $p2rc = $? >> 8; last; }
+        if ($r == $p2pid) { $p2rc = ($? & 127) ? 128 + ($? & 127) : ($? >> 8); last; }
         sleep(1);
     }
     is($p2rc, 0, 'utility finished (the recovery-conf without a final newline did not stop recovery)')

@@ -594,10 +594,11 @@ new_node_setting(PGconn *conn, SubscriberCreateContext *ctx, const char *name)
 	char	   *boot_val;
 	bool		from_auto;
 	bool		from_conf_file;
+	bool		from_process_args;
 
 	printfPQExpBuffer(query,
 					  "SELECT setting, coalesce(sourcefile, ''),"
-					  " coalesce(boot_val, setting)"
+					  " coalesce(boot_val, setting), source"
 					  " FROM pg_settings WHERE name = '%s'", name);
 	res = debug_exec(conn, query->data);
 	if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1)
@@ -610,9 +611,19 @@ new_node_setting(PGconn *conn, SubscriberCreateContext *ctx, const char *name)
 		size_t		len = strlen(file);
 		const char *auto_name = "postgresql.auto.conf";
 
+		const char *source = PQgetvalue(res, 0, 3);
+
 		from_auto = len >= strlen(auto_name) &&
 			strcmp(file + len - strlen(auto_name), auto_name) == 0;
 		from_conf_file = len > 0 && !from_auto;
+
+		/*
+		 * A value the source took from its own command line or environment is
+		 * not part of the copied configuration: the new node is started
+		 * without it.
+		 */
+		from_process_args = strcmp(source, "command line") == 0 ||
+			strcmp(source, "environment variable") == 0;
 	}
 	PQclear(res);
 	destroyPQExpBuffer(query);
@@ -621,12 +632,14 @@ new_node_setting(PGconn *conn, SubscriberCreateContext *ctx, const char *name)
 		val = conf_file_last_value(ctx->postgresql_auto_conf, name);
 	if (val == NULL && !from_auto && ctx->postgresql_conf)
 		val = conf_file_last_value(ctx->postgresql_conf, name);
-	if (val == NULL && from_conf_file && ctx->postgresql_conf)
+	if (val == NULL && (from_process_args ||
+						(from_conf_file && ctx->postgresql_conf)))
 	{
 		/*
-		 * The source set this in its own postgresql.conf, which
-		 * --postgresql-conf replaces; the replacement does not mention it, so
-		 * the new node runs with the built-in default.
+		 * The source set this on its own command line, or in its own
+		 * postgresql.conf, which --postgresql-conf replaces; nothing in the
+		 * new node's configuration mentions it, so it runs with the built-in
+		 * default.
 		 */
 		pg_free(source_val);
 		return boot_val;
@@ -907,8 +920,20 @@ remove_data_dir_if_forced(bool force)
 
 	stop_postgres_in_data_dir();
 
-	/* the links vanish with the data directory, so do this first */
+	/*
+	 * The links to the external directories vanish with the data directory,
+	 * so empty them first, and keep the data directory (and its manifest) if
+	 * that fails: a retry then still finds them.
+	 */
 	external_ok = remove_external_dirs(data_dir);
+	if (!external_ok)
+	{
+		print_msg(VERBOSITY_NORMAL,
+				  _("warning: not removing data directory %s while directories "
+					"it links to could not be emptied; fix that and run "
+					"--cleanup --force again\n"), data_dir);
+		return false;
+	}
 
 	print_msg(VERBOSITY_NORMAL,
 			  _("  removing data directory %s ...\n"), data_dir);
@@ -920,7 +945,7 @@ remove_data_dir_if_forced(bool force)
 		return false;
 	}
 
-	return external_ok;
+	return true;
 }
 
 /*
@@ -1270,8 +1295,7 @@ cleanup_upstream_node_resources(BidirectionalState *state, const char *subscribe
 		PeerNodeInfo *peer = &state->peers[i];
 		PGconn	   *peer_conn;
 
-		if (!peer->dsn || !peer->dsn[0])
-			continue;
+		bool		recorded;
 
 		/*
 		 * Only attempt to drop -- and only require connectivity for --
@@ -1280,9 +1304,21 @@ cleanup_upstream_node_resources(BidirectionalState *state, const char *subscribe
 		 * a same-named resource from an unrelated join, nor report
 		 * "incomplete" over a peer that was never touched.
 		 */
-		if ((!peer->slot_creation_lsn || !peer->slot_creation_lsn[0]) &&
-			!peer->reverse_sub_created)
+		recorded = (peer->slot_creation_lsn && peer->slot_creation_lsn[0]) ||
+			peer->reverse_sub_created;
+		if (!recorded)
 			continue;
+
+		/* a record without an address cannot be cleaned up; do not claim to */
+		if (!peer->dsn || !peer->dsn[0])
+		{
+			print_msg(VERBOSITY_NORMAL,
+					  _("warning: the record for peer \"%s\" lists resources but "
+						"no address; remove them by hand\n"),
+					  peer->node_name ? peer->node_name : "?");
+			fully_cleaned = false;
+			continue;
+		}
 
 		peer_conn = PQconnectdb(peer->dsn);
 		if (PQstatus(peer_conn) != CONNECTION_OK)
@@ -1726,6 +1762,34 @@ run_cleanup_mode_if_requested(SubscriberCreateContext *ctx)
 	if (!ctx->bidir.cleanup_mode)
 		return;
 
+	/*
+	 * A backup that failed part-way may have left the source's own manifest
+	 * in the data directory, next to this run's pending record.  They name
+	 * different nodes then; do not guess which one to act on.
+	 */
+	if (file_exists(ctx->bidir.manifest_path) &&
+		file_exists(ctx->bidir_pending_path))
+	{
+		BidirectionalState scratch;
+		char	   *m_name = NULL;
+		char	   *p_name = NULL;
+		char	   *ignored_db = NULL;
+		char	   *ignored_dsn = NULL;
+
+		memset(&scratch, 0, sizeof(scratch));
+		if (read_manifest(ctx->bidir.manifest_path, &scratch, &m_name,
+						  &ignored_db, &ignored_dsn) &&
+			read_manifest(ctx->bidir_pending_path, &scratch, &p_name,
+						  &ignored_db, &ignored_dsn) &&
+			strcmp(m_name, p_name) != 0)
+			die(_("manifest %s belongs to node \"%s\" but the pending record "
+				  "%s belongs to \"%s\"; the manifest was probably copied "
+				  "from the source by an interrupted backup. Remove it and "
+				  "run --cleanup again.\n"),
+				ctx->bidir.manifest_path, m_name,
+				ctx->bidir_pending_path, p_name);
+	}
+
 	if (read_manifest(ctx->bidir.manifest_path, &ctx->bidir, &sub_name, &db, &src_dsn))
 	{
 		if (ctx->subscriber_name != NULL &&
@@ -1754,9 +1818,17 @@ run_cleanup_mode_if_requested(SubscriberCreateContext *ctx)
 	 * --cleanup.
 	 */
 	if (read_manifest(ctx->bidir_pending_path, &ctx->bidir, &sub_name, &db, &src_dsn))
+	{
+		if (ctx->subscriber_name != NULL &&
+			strcmp(ctx->subscriber_name, sub_name) != 0)
+			die(_("pending record %s belongs to node \"%s\", not \"%s\"; "
+				  "refusing to clean up another node's state.\n"),
+				ctx->bidir_pending_path, sub_name, ctx->subscriber_name);
+
 		/* cleanup_partial_state() removes the sidecar itself on success. */
 		exit(cleanup_partial_state(&ctx->bidir, sub_name, db, src_dsn,
 								   ctx->bidir.force_cleanup) ? 0 : 1);
+	}
 
 	/*
 	 * Neither record exists -- there's no slot/subscription bookkeeping to
@@ -2214,6 +2286,13 @@ catchup_to_restore_point(SubscriberCreateContext *ctx)
 	print_msg(VERBOSITY_NORMAL, _("Creating restore point \"%s\" on remote node ...\n"),
 			  restore_point_name);
 	provider_conn = connectdb(ctx->prov_connstr);
+
+	/*
+	 * The first check was made before the backup, which can take long; a
+	 * native subscription enabled meanwhile would be in the clone.  Look
+	 * again right before the restore point fixes what the clone contains.
+	 */
+	check_no_native_subscriptions(provider_conn);
 	ctx->remote_lsn = create_restore_point(provider_conn, restore_point_name);
 	PQfinish(provider_conn);
 	provider_conn = NULL;
@@ -3043,7 +3122,21 @@ run_basebackup(const char *provider_connstr, const char *data_dir,
 	if (extra_basebackup_args != NULL)
 		appendPQExpBuffer(cmd, " %s", extra_basebackup_args);
 
-	print_msg(VERBOSITY_DEBUG, _("Running pg_basebackup: %s.\n"), cmd->data);
+	/*
+	 * Show the command, but not cmd->data: its connection string may still
+	 * hold an sslpassword.
+	 */
+	{
+		PQExpBuffer shown = createPQExpBuffer();
+
+		appendPQExpBuffer(shown, "%s -D %s -d %s -X s -c fast -P%s%s%s",
+						  exec_path, data_dir, redacted_connstr(provider_connstr),
+						  verbosity >= VERBOSITY_VERBOSE ? " -v" : "",
+						  extra_basebackup_args ? " " : "",
+						  extra_basebackup_args ? extra_basebackup_args : "");
+		print_msg(VERBOSITY_DEBUG, _("Running pg_basebackup: %s.\n"), shown->data);
+		destroyPQExpBuffer(shown);
+	}
 	if (password != NULL)
 	{
 		if (getenv("PGPASSWORD") != NULL)
@@ -3747,8 +3840,8 @@ remove_unwanted_data(PGconn *conn)
 {
 	PGresult   *res;
 
-	rollback_prepared_xacts(conn);
 	check_no_spock_dependents(conn);
+	rollback_prepared_xacts(conn);
 
 	/*
 	 * Remove replication identifiers (9.4 will get them removed by dropping
@@ -6163,10 +6256,10 @@ postmaster_is_alive(pid_t pid)
 /*
  * Refuse to go on unless conn reaches the postmaster running from our own
  * data directory.  The clone starts with the source's system identifier, so
- * that cannot tell the two servers apart; the postmaster start time can: the
- * pid file records it (line 3), and the server reports its own.  Without this
- * a --subscriber-dsn that points at the source would have its spock catalog
- * dropped.
+ * that cannot tell the two servers apart.  The server's data_directory must
+ * be ours; the postmaster start time, which the pid file records (line 3) and
+ * the server reports, is a second check.  Without this a --subscriber-dsn
+ * that points at the source would have its spock catalog dropped.
  */
 static void
 check_connected_to_local_postmaster(PGconn *conn)
@@ -6177,6 +6270,7 @@ check_connected_to_local_postmaster(PGconn *conn)
 	int			i;
 	PGresult   *res;
 	long		server_start;
+	char	   *server_dir;
 
 	pidf = fopen(pid_file, "r");
 	if (pidf == NULL)
@@ -6191,7 +6285,8 @@ check_connected_to_local_postmaster(PGconn *conn)
 	 * floor(), not a bare ::bigint, which rounds: the pid file holds whole
 	 * seconds, truncated.
 	 */
-	res = debug_exec(conn, "SELECT floor(extract(epoch FROM pg_postmaster_start_time()))::bigint");
+	res = debug_exec(conn, "SELECT floor(extract(epoch FROM pg_postmaster_start_time()))::bigint,"
+					 " current_setting('data_directory')");
 	if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1)
 	{
 		PQclear(res);
@@ -6199,7 +6294,23 @@ check_connected_to_local_postmaster(PGconn *conn)
 			PQerrorMessage(conn));
 	}
 	server_start = atol(PQgetvalue(res, 0, 0));
+	server_dir = pg_strdup(PQgetvalue(res, 0, 1));
 	PQclear(res);
+
+#ifndef WIN32
+	{
+		char		want[PATH_MAX];
+		char		got[PATH_MAX];
+
+		if (realpath(data_dir, want) == NULL || realpath(server_dir, got) == NULL ||
+			strcmp(want, got) != 0)
+			die(_("--subscriber-dsn does not connect to the postmaster running "
+				  "from \"%s\" (it reports data directory \"%s\"); it may "
+				  "route to the source or another server. Refusing to run "
+				  "catalog operations against it.\n"), data_dir, server_dir);
+	}
+#endif
+	pg_free(server_dir);
 
 	/*
 	 * The pid file's start time and the server's are taken a moment apart in
@@ -6270,7 +6381,9 @@ WriteRecoveryConf(PQExpBuffer contents)
 			progname, filename, strerror(errno));
 	}
 
-	fclose(cf);
+	if (fclose(cf) != 0)
+		die(_("%s: could not write to file \"%s\": %s\n"),
+			progname, filename, strerror(errno));
 
 	{
 		snprintf(filename, sizeof(filename), "%s/standby.signal", data_dir);
@@ -6280,6 +6393,8 @@ WriteRecoveryConf(PQExpBuffer contents)
 			die(_("%s: could not create file \"%s\": %s\n"), progname, filename, strerror(errno));
 		}
 
-		fclose(cf);
+		if (fclose(cf) != 0)
+			die(_("%s: could not write to file \"%s\": %s\n"),
+				progname, filename, strerror(errno));
 	}
 }

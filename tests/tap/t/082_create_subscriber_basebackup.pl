@@ -307,6 +307,8 @@ like($cmd_out, qr/Running pg_basebackup: .*-X s -c fast/,
      'pg_basebackup requested with streamed WAL and fast checkpoint');
 unlike($cmd_out, qr/(?<!ssl)password=/,
        'the password is not on the pg_basebackup command line or in debug output');
+unlike($cmd_out, qr/ssl_secret_061/,
+       'the sslpassword is not echoed in the debug output');
 like($cmd_out, qr/secret option other than the password/,
      'a secret option that cannot be moved off the command line is warned about');
 

@@ -241,7 +241,15 @@ remove_tablespace_data(const char *dir)
 	bool		ok = true;
 
 	if (names == NULL)
-		return true;			/* nothing to remove, or already gone */
+	{
+		/* pgfnames() fails for any opendir() error, not only a missing one */
+		if (!file_exists(dir))
+			return true;		/* already gone */
+		print_msg(VERBOSITY_NORMAL,
+				  _("warning: could not list %s; its tablespace data was "
+					"not removed\n"), dir);
+		return false;
+	}
 	for (char **np = names; *np != NULL; np++)
 	{
 		char		sub[MAXPGPATH];
