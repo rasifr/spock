@@ -582,3 +582,20 @@ read_manifest(const char *manifest_path, BidirectionalState *state,
 
 	return true;
 }
+
+/*
+ * Remove the join manifest a base backup copied from the source, if any.
+ */
+void
+discard_inherited_manifest(const char *dir)
+{
+	char		path[MAXPGPATH];
+
+	snprintf(path, sizeof(path), "%s/" BIDIR_MANIFEST_NAME, dir);
+	if (unlink(path) == 0)
+		print_msg(VERBOSITY_VERBOSE,
+				  _("Removed the source's own join manifest from the backup.\n"));
+	else if (errno != ENOENT)
+		die(_("could not remove \"%s\" copied from the source: %s\n"),
+			path, strerror(errno));
+}

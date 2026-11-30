@@ -113,6 +113,12 @@ extern char *expand_tilde(char *path);
 extern bool is_pg_dir(const char *path);
 extern void copy_file(char *fromfile, char *tofile, bool append);
 extern char *get_connstr(char *connstr, char *dbname);
+extern void validate_extra_basebackup_args(const char *args);
+extern char *validate_replication_set_input(char *replication_sets);
+extern char **get_database_list(char *databases, int *n_databases);
+extern char *generate_restore_point_name(void);
+extern PGconn *connectdb(const char *connstr);
+extern void maybe_test_fail_after(const char *step_name);
 
 /* manifest.c */
 extern void write_manifest(BidirectionalState *state, const char *subscriber_name,
@@ -120,5 +126,6 @@ extern void write_manifest(BidirectionalState *state, const char *subscriber_nam
 extern bool read_manifest(const char *manifest_path, BidirectionalState *state,
 						  char **subscriber_name_out, char **dbname_out,
 						  char **source_dsn_out);
+extern void discard_inherited_manifest(const char *dir);
 
 #endif							/* SPOCK_CREATE_SUBSCRIBER_H */

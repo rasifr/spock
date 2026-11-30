@@ -15,6 +15,7 @@
 #include <pwd.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include "common/file_utils.h"
@@ -822,4 +823,180 @@ copy_file(char *fromfile, char *tofile, bool append)
 	close(srcfd);
 
 	pg_free(buffer);
+}
+
+/*
+ * Reject --extra-basebackup-args values containing shell control
+ * characters. The args are appended to a system() command string, so
+ * semicolons, pipes, backticks, and similar metacharacters would allow
+ * arbitrary command injection.
+ */
+void
+validate_extra_basebackup_args(const char *args)
+{
+	const char *p;
+
+	for (p = args; *p; p++)
+	{
+		if (*p == ';' || *p == '|' || *p == '&' || *p == '`' ||
+			*p == '$' || *p == '(' || *p == ')' ||
+			*p == '<' || *p == '>' || *p == '{' || *p == '}' ||
+			*p == '\n' || *p == '\r')
+			die(_("--extra-basebackup-args contains unsafe shell characters\n"));
+	}
+}
+
+/*
+ * Validates input of the replication sets and returns normalized data.
+ */
+char *
+validate_replication_set_input(char *replication_sets)
+{
+	char	   *name;
+	PQExpBuffer retbuf = createPQExpBuffer();
+	char	   *ret;
+	bool		first = true;
+
+	if (!replication_sets)
+		return NULL;
+
+	name = strtok(replication_sets, " ,");
+	while (name != NULL)
+	{
+		const char *cp;
+
+		if (strlen(name) == 0)
+			die(_("Replication set name \"%s\" is too short\n"), name);
+
+		if (strlen(name) >= NAMEDATALEN)
+			die(_("Replication set name \"%s\" is too long\n"), name);
+
+		for (cp = name; *cp; cp++)
+		{
+			if (!((*cp >= 'a' && *cp <= 'z')
+				  || (*cp >= '0' && *cp <= '9')
+				  || (*cp == '_')
+				  || (*cp == '-')))
+			{
+				die(_("Replication set name \"%s\" contains invalid character\n"),
+					name);
+			}
+		}
+
+		if (first)
+			first = false;
+		else
+			appendPQExpBufferStr(retbuf, ", ");
+		appendPQExpBufferStr(retbuf, name);
+
+		name = strtok(NULL, " ,");
+	}
+
+	ret = pg_strdup(retbuf->data);
+	destroyPQExpBuffer(retbuf);
+
+	return ret;
+}
+
+char **
+get_database_list(char *databases, int *n_databases)
+{
+	const char *c;
+	char	  **result;
+	char	   *copy;
+	char	   *tok;
+	char	   *next;
+	int			num = 1;
+
+	for (c = databases; *c; c++)
+		if (*c == ',')
+			num++;
+	result = palloc0(num * sizeof(char *));
+
+	/* work on a copy so the argument is left intact */
+	copy = pstrdup(databases);
+	num = 0;
+	for (tok = copy;; tok = next)
+	{
+		next = strchr(tok, ',');
+		if (next)
+			*next++ = '\0';
+
+		/* "a," or "a,,b" would otherwise leave entries unset */
+		if (tok[0] == '\0')
+			die(_("--databases contains an empty database name: \"%s\"\n"),
+				databases);
+		result[num++] = pstrdup(tok);
+
+		if (next == NULL)
+			break;
+	}
+	pfree(copy);
+	*n_databases = num;
+	return result;
+}
+
+char *
+generate_restore_point_name(void)
+{
+	char	   *rpn = malloc(NAMEDATALEN);
+	struct timeval tv;
+
+	if (rpn == NULL)
+		die(_("out of memory\n"));
+
+	/*
+	 * The name must differ between runs: recovery stops at the first restore
+	 * point with a matching name, so a repeated name from a reused data
+	 * directory would stop it early.  random() alone repeats across runs on
+	 * platforms where it is unseeded or seeded with the same second.
+	 */
+	gettimeofday(&tv, NULL);
+	snprintf(rpn, NAMEDATALEN, "spock_create_subscriber_%x%05x_%x_%lx",
+			 (unsigned int) tv.tv_sec, (unsigned int) tv.tv_usec,
+			 (unsigned int) getpid(), (unsigned long) random());
+	return rpn;
+}
+
+PGconn *
+connectdb(const char *connstr)
+{
+	PGconn	   *conn;
+
+	/*
+	 * Have TCP notice a peer that has vanished, so a poll in flight ends with
+	 * a connection error instead of blocking for the kernel's default of
+	 * hours.  The connection string comes last and wins, so anything the user
+	 * set explicitly is kept.
+	 */
+	const char *keywords[] = {"keepalives", "keepalives_idle",
+		"keepalives_interval", "keepalives_count", "tcp_user_timeout",
+	"dbname", NULL};
+	const char *values[] = {"1", "30", "10", "3", "60000", connstr, NULL};
+
+	conn = PQconnectdbParams(keywords, values, 1);
+	if (PQstatus(conn) != CONNECTION_OK)
+		die(_("Connection to database failed: %s, connection string was: %s\n"),
+			PQerrorMessage(conn), redacted_connstr(connstr));
+
+	return conn;
+}
+
+/*
+ * Test-only hook: abort the join right after a named Phase 3 step, if the
+ * caller asked for it via SPOCK_CREATE_SUBSCRIBER_TEST_FAIL_AFTER.
+ *
+ * This exists so TAP tests can exercise --cleanup recovery at each of the
+ * post-catchup cutover steps (coverage barrier, forwarding teardown, peer
+ * sub enable, reverse subscriptions, and the final verification) without
+ * relying on racy external SIGKILL timing. It has no effect unless that
+ * environment variable is set, so it is inert in production use.
+ */
+void
+maybe_test_fail_after(const char *step_name)
+{
+	const char *fail_after = getenv("SPOCK_CREATE_SUBSCRIBER_TEST_FAIL_AFTER");
+
+	if (fail_after != NULL && strcmp(fail_after, step_name) == 0)
+		die(_("test-injected failure after step \"%s\"\n"), step_name);
 }
