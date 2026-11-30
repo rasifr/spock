@@ -906,7 +906,7 @@ validate_replication_set_input(char *replication_sets)
 	return ret;
 }
 
-char **
+char	  **
 get_database_list(char *databases, int *n_databases)
 {
 	const char *c;

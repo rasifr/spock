@@ -770,9 +770,9 @@ check_preconditions(PGconn *source_conn, const char *source_node_name,
 
 	/*
 	 * Source: the base backup holds two WAL senders (-X s) and, unless the
-	 * caller turned it off, a temporary physical slot; the logical source slot
-	 * needs one more unless it replaces a stale one (source_slots_needed is
-	 * worked out by the caller).
+	 * caller turned it off, a temporary physical slot; the logical source
+	 * slot needs one more unless it replaces a stale one (source_slots_needed
+	 * is worked out by the caller).
 	 */
 	{
 		char	   *rev = sub_name_for(source_node_name, subscriber_name);
@@ -792,8 +792,8 @@ check_preconditions(PGconn *source_conn, const char *source_node_name,
 	PQclear(res);
 
 	/*
-	 * Everything committed on the source so far must have reached its existing
-	 * peers, i.e. nothing (DDL or data) is still in flight to them.
+	 * Everything committed on the source so far must have reached its
+	 * existing peers, i.e. nothing (DDL or data) is still in flight to them.
 	 * spock.queue's row count is not a usable signal here: queue_message()
 	 * (spock_queue.c) only ever inserts into it, so its count is
 	 * monotonically non-decreasing and is never zero on any node that has
@@ -1586,8 +1586,8 @@ parse_options(int argc, char **argv, SubscriberCreateContext *ctx)
 				data_dir = expand_tilde(pg_strdup(optarg));
 
 				/*
-				 * Paths derived from data_dir (the pending sidecar) must
-				 * land next to it, not inside it, so drop a trailing slash.
+				 * Paths derived from data_dir (the pending sidecar) must land
+				 * next to it, not inside it, so drop a trailing slash.
 				 */
 				canonicalize_path(data_dir);
 				break;
@@ -1977,10 +1977,10 @@ bidir_preflight(SubscriberCreateContext *ctx)
 	ctx->remote_info = get_remote_info(provider_conn);
 
 	/*
-	 * Inherit the replication sets already in use by the cluster
-	 * being joined, rather than accept a separately specified list --
-	 * see the die() in parse_options() that rejects
-	 * --replication-sets together with --bidirectional.
+	 * Inherit the replication sets already in use by the cluster being
+	 * joined, rather than accept a separately specified list -- see the die()
+	 * in parse_options() that rejects --replication-sets together with
+	 * --bidirectional.
 	 */
 	ctx->replication_sets = get_source_mesh_replication_sets(provider_conn);
 	print_msg(VERBOSITY_VERBOSE,
@@ -2001,9 +2001,10 @@ bidir_preflight(SubscriberCreateContext *ctx)
 					  redacted_connstr(ctx->bidir.peers[pi].dsn),
 					  ctx->bidir.peers[pi].slot_name);
 	}
+
 	/*
-	 * A subscriber name taken by a node of the mesh also generates the name of
-	 * a slot that mesh already uses, so report the collision itself before
+	 * A subscriber name taken by a node of the mesh also generates the name
+	 * of a slot that mesh already uses, so report the collision itself before
 	 * anything about slots.  check_preconditions() repeats the test.
 	 */
 	{
@@ -2057,8 +2058,8 @@ bidir_preflight(SubscriberCreateContext *ctx)
 	}
 
 	/*
-	 * The programs used after the backup (the catalog strip runs
-	 * pg_resetwal on the promoted copy) must exist and match this version.
+	 * The programs used after the backup (the catalog strip runs pg_resetwal
+	 * on the promoted copy) must exist and match this version.
 	 */
 	pg_free(find_other_exec_or_die(argv0, "pg_basebackup"));
 	pg_free(find_other_exec_or_die(argv0, "pg_ctl"));
@@ -2068,9 +2069,9 @@ bidir_preflight(SubscriberCreateContext *ctx)
 	check_no_native_subscriptions(provider_conn);
 
 	/*
-	 * DROP EXTENSION spock CASCADE runs on the promoted copy, long
-	 * after the backup; the source's catalogs are identical now, so
-	 * find collateral dependents here instead.
+	 * DROP EXTENSION spock CASCADE runs on the promoted copy, long after the
+	 * backup; the source's catalogs are identical now, so find collateral
+	 * dependents here instead.
 	 */
 	check_no_spock_dependents(provider_conn);
 	ctx->use_existing_data_dir = check_data_dir(data_dir, ctx->remote_info);
@@ -2142,8 +2143,8 @@ create_replication_slots(SubscriberCreateContext *ctx)
 
 		/*
 		 * The ordinary path clones the same physical backup, so the clone
-		 * carries the provider's native subscriptions too; once promoted
-		 * they would compete with the provider for its upstream slots.
+		 * carries the provider's native subscriptions too; once promoted they
+		 * would compete with the provider for its upstream slots.
 		 * pg_subscription is shared, so one check covers the instance.
 		 * (--bidirectional made this check in bidir_preflight().)
 		 */
@@ -2309,8 +2310,8 @@ catchup_to_restore_point(SubscriberCreateContext *ctx)
 		CopyConfFile(ctx->recovery_conf, "postgresql.auto.conf", true);
 
 		/*
-		 * The recovery target lines are appended next; a last line without
-		 * a newline would swallow the first of them (or comment it out).
+		 * The recovery target lines are appended next; a last line without a
+		 * newline would swallow the first of them (or comment it out).
 		 */
 		snprintf(auto_conf_path, sizeof(auto_conf_path),
 				 "%s/postgresql.auto.conf", data_dir);
@@ -6001,11 +6002,11 @@ wait_postmaster_connection(const char *connstr)
 	print_msg(VERBOSITY_VERBOSE, "Waiting for PostgreSQL to accept connections ...");
 
 	/*
-	 * First wait for Postmaster to come up.  Callers have already started
-	 * it, and it writes its pid file first thing, so a postmaster that is
-	 * still absent after a generous grace period has died (this is also
-	 * reached when a connection was lost, and --stall-timeout and
-	 * --max-wait are not checked here).
+	 * First wait for Postmaster to come up.  Callers have already started it,
+	 * and it writes its pid file first thing, so a postmaster that is still
+	 * absent after a generous grace period has died (this is also reached
+	 * when a connection was lost, and --stall-timeout and --max-wait are not
+	 * checked here).
 	 */
 	for (;;)
 	{

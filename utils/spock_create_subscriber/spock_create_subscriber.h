@@ -108,7 +108,7 @@ extern void print_msg(VerbosityLevelEnum level, const char *fmt,...)
 extern PGresult *debug_exec(PGconn *conn, const char *query);
 extern PGresult *debug_exec_sensitive(PGconn *conn, const char *query, const char *what);
 extern void append_shell_arg(PQExpBuffer buf, const char *str);
-extern int parse_checked_int(const char *arg, const char *opt_name);
+extern int	parse_checked_int(const char *arg, const char *opt_name);
 extern char *validated_existing_path(const char *arg, const char *file_label);
 extern void ensure_trailing_newline(const char *path);
 extern bool remove_external_dirs(const char *pgdata);

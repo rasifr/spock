@@ -538,9 +538,9 @@ check_node_ready_for_join(PGconn *conn, const char *node_label,
 
 	/*
 	 * A node row for the new node (spock.sub_drop() removes the one of its
-	 * last subscription, so this is left by hand or by a crash) makes creating
-	 * the reverse subscription fail after promotion when its address differs
-	 * from the new node's.  No node of that name may be known yet.
+	 * last subscription, so this is left by hand or by a crash) makes
+	 * creating the reverse subscription fail after promotion when its address
+	 * differs from the new node's.  No node of that name may be known yet.
 	 */
 	{
 		char	   *lit = PQescapeLiteral(conn, subscriber_name,
