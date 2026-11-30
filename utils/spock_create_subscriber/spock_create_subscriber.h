@@ -83,6 +83,8 @@ typedef struct BidirectionalState
 /* spock_create_subscriber.c */
 extern void die(const char *fmt,...)
 			pg_attribute_printf(1, 2);
+extern void die_if_time_to_stop(void);
+extern bool replication_slot_exists(PGconn *conn, const char *slot_name);
 
 typedef enum
 {
@@ -90,6 +92,13 @@ typedef enum
 	VERBOSITY_VERBOSE,
 	VERBOSITY_DEBUG
 } VerbosityLevelEnum;
+
+/* A replication set and its fingerprint, see compute_repset_fingerprints(). */
+typedef struct RepsetFingerprintEntry
+{
+	char	   *set_name;
+	char	   *fingerprint;
+} RepsetFingerprintEntry;
 
 /* common.c */
 extern VerbosityLevelEnum verbosity;
@@ -127,5 +136,19 @@ extern bool read_manifest(const char *manifest_path, BidirectionalState *state,
 						  char **subscriber_name_out, char **dbname_out,
 						  char **source_dsn_out);
 extern void discard_inherited_manifest(const char *dir);
+
+/* preflight.c */
+extern void compute_repset_fingerprints(PGconn *conn, Oid node_id, const char *selected_filter, RepsetFingerprintEntry **out, int *nout);
+extern void free_repset_fingerprints(RepsetFingerprintEntry *entries, int n);
+extern char *get_source_mesh_replication_sets(PGconn *conn);
+extern char *build_selected_set_name_filter(PGconn *conn);
+extern void check_mesh_edges(PGconn *conn, const char *this_node_name, char **all_names, int total_nodes);
+extern void check_peer_identity(PGconn *peer_conn, const char *expected_name);
+extern void check_node_ready_for_join(PGconn *conn, const char *node_label, int slots_needed, int senders_needed, const char *subscriber_name, const char *reverse_sub_name, const char *peer_slot_name);
+extern void check_single_spock_database(PGconn *conn, const char *base_prov_connstr, const char *current_dbname);
+extern void check_no_native_subscriptions(PGconn *conn);
+extern void check_subscriber_dsn_unused(const char *sub_connstr);
+extern void check_spock_version_at_least_6(PGconn *conn, const char *node_label);
+extern void wait_for_outbound_drain(PGconn *conn, const char *ignore_slot);
 
 #endif							/* SPOCK_CREATE_SUBSCRIBER_H */
