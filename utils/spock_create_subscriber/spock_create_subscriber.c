@@ -165,19 +165,11 @@ typedef struct SubscriberCreateContext
 	CatalogCapture capture;
 } SubscriberCreateContext;
 
-typedef enum
-{
-	VERBOSITY_NORMAL,
-	VERBOSITY_VERBOSE,
-	VERBOSITY_DEBUG
-} VerbosityLevelEnum;
-
 static char *argv0 = NULL;
 static const char *progname;
 static char *data_dir = NULL;
 static char pid_file[MAXPGPATH];
 static time_t start_time;
-static VerbosityLevelEnum verbosity = VERBOSITY_NORMAL;
 
 /* defined as static so that die() can close them */
 static PGconn *subscriber_conn = NULL;
@@ -206,16 +198,9 @@ static void drop_pending_slots(void);
 static void sigexit_handler(int sig);
 static void die_if_time_to_stop(void);
 static void usage(void);
-static void print_msg(VerbosityLevelEnum level, const char *fmt,...)
-			pg_attribute_printf(2, 3);
-static PGresult *debug_exec(PGconn *conn, const char *query);
-static PGresult *debug_exec_sensitive(PGconn *conn, const char *query,
-									  const char *what);
 
 static int	run_pg_ctl(const char *arg);
 static void validate_extra_basebackup_args(const char *args);
-static int	parse_checked_int(const char *arg, const char *opt_name);
-static char *validated_existing_path(const char *arg, const char *file_label);
 static void run_basebackup(const char *provider_connstr, const char *data_dir,
 						   const char *extra_basebackup_args);
 static char *reset_subscriber_sysid(const char *data_dir);
@@ -252,10 +237,10 @@ static RemoteInfo *get_remote_info(PGconn *conn);
 static bool extension_exists(PGconn *conn, const char *extname);
 static void install_extension(PGconn *conn, const char *extname);
 
-static void ensure_trailing_newline(const char *path);
 static void discard_inherited_manifest(const char *dir);
-static bool remove_external_dirs(const char *pgdata);
 static void rollback_prepared_xacts(PGconn *conn);
+static void CopyConfFile(char *fromfile, char *tofile, bool append);
+static void WriteRecoveryConf(PQExpBuffer contents);
 static void ensure_output_plugin_libraries_has_spock(const char *data_dir);
 static char *read_postgres_guc(const char *data_dir, const char *name);
 static void check_subscriber_config(const char *data_dir, bool bidirectional);
@@ -268,22 +253,10 @@ static void check_reused_data_dir_is_safe(const char *data_dir, RemoteInfo *remo
 
 static char *read_sysid(const char *data_dir);
 
-static void WriteRecoveryConf(PQExpBuffer contents);
-static void CopyConfFile(char *fromfile, char *tofile, bool append);
 
-static char *get_connstr_dbname(char *connstr);
-static char *PQconninfoParamsToConnstr(const char *const *keywords, const char *const *values);
-static void appendPQExpBufferConnstrValue(PQExpBuffer buf, const char *str);
 
-static bool file_exists(const char *path);
 static void check_sidecar_dir_writable(const char *sidecar_path);
-static char *filter_connstr(const char *connstr, bool drop_secrets,
-							char **password_out, bool *other_secret);
-static char *redacted_connstr(const char *connstr);
 static void reset_catchup_recovery_settings(const char *connstr);
-static char *expand_tilde(char *path);
-static bool is_pg_dir(const char *path);
-static void copy_file(char *fromfile, char *tofile, bool append);
 static char *find_other_exec_or_die(const char *argv0, const char *target);
 static bool postmaster_is_alive(pid_t pid);
 static long get_pgpid(void);
@@ -1299,52 +1272,6 @@ check_node_ready_for_join(PGconn *conn, const char *node_label,
 }
 
 /*
- * Free space, in bytes, available to us on the filesystem holding path, which
- * may not exist yet: the nearest existing ancestor of the absolute path is
- * measured.  Returns false, after saying so, if that cannot be done.
- */
-static bool
-free_bytes_at_path(const char *path_in, uint64 *avail)
-{
-	char	   *path;
-	struct statvfs sv;
-
-	if (is_absolute_path(path_in))
-		path = pg_strdup(path_in);
-	else
-	{
-		char		cwd[MAXPGPATH];
-
-		if (getcwd(cwd, sizeof(cwd)) == NULL)
-		{
-			print_msg(VERBOSITY_NORMAL,
-					  _("WARNING: not checking free disk space for \"%s\": "
-						"could not get the current directory: %s\n"),
-					  path_in, strerror(errno));
-			return false;
-		}
-		path = psprintf("%s/%s", cwd, path_in);
-	}
-
-	while (statvfs(path, &sv) != 0)
-	{
-		if (errno != ENOENT || strlen(path) <= 1)
-		{
-			print_msg(VERBOSITY_NORMAL,
-					  _("WARNING: not checking free disk space for \"%s\": "
-						"could not stat \"%s\": %s\n"),
-					  path_in, path, strerror(errno));
-			pg_free(path);
-			return false;
-		}
-		get_parent_directory(path);
-	}
-	pg_free(path);
-	*avail = (uint64) sv.f_bavail * (uint64) sv.f_frsize;
-	return true;
-}
-
-/*
  * An early warning, before the base backup is started, that the new node may
  * not have room for it.  The estimate is the total size of the source's
  * databases plus 10% for the WAL streamed while the copy runs and for growth,
@@ -1395,63 +1322,6 @@ check_backup_disk_space(PGconn *source_conn)
 			data_dir,
 			(unsigned long long) (available / (1024 * 1024)),
 			(unsigned long long) (needed / (1024 * 1024)));
-}
-
-/*
- * Value of the last "key = value" line for key in a postgresql.conf-style
- * file, or NULL if there is none.  Handles optional '=', single quotes and
- * trailing comments; it is enough for the plain integer settings read here.
- */
-static char *
-conf_file_last_value(const char *path, const char *key)
-{
-	FILE	   *f = fopen(path, "r");
-	char		line[1024];
-	char	   *val = NULL;
-	size_t		klen = strlen(key);
-
-	if (f == NULL)
-		return NULL;
-	while (fgets(line, sizeof(line), f) != NULL)
-	{
-		char	   *p = line;
-		char	   *end;
-
-		while (isspace((unsigned char) *p))
-			p++;
-		if (pg_strncasecmp(p, key, klen) != 0)
-			continue;
-		p += klen;
-		if (!isspace((unsigned char) *p) && *p != '=')
-			continue;
-		while (isspace((unsigned char) *p))
-			p++;
-		if (*p == '=')
-			p++;
-		while (isspace((unsigned char) *p))
-			p++;
-		if (*p == '\'')
-		{
-			p++;
-			end = strchr(p, '\'');
-			if (end == NULL)
-				continue;
-			*end = '\0';
-		}
-		else
-		{
-			end = strchr(p, '#');
-			if (end != NULL)
-				*end = '\0';
-			end = p + strlen(p);
-			while (end > p && isspace((unsigned char) end[-1]))
-				*--end = '\0';
-		}
-		pg_free(val);
-		val = pg_strdup(p);
-	}
-	fclose(f);
-	return val;
 }
 
 /*
@@ -1934,132 +1804,6 @@ stop_postgres_in_data_dir(void)
 		run_pg_ctl("stop -m fast");
 		wait_postmaster_shutdown();
 	}
-}
-
-static bool
-is_symlink(const char *path)
-{
-	struct stat st;
-
-	return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
-}
-
-/*
- * Resolve the symlink at "link" into "target".  Only absolute targets are
- * accepted, so what gets emptied is never relative to an unknown directory.
- */
-static bool
-absolute_link_target(const char *link, char *target, size_t size)
-{
-	ssize_t		n = readlink(link, target, size - 1);
-
-	if (n <= 0 || target[0] != '/')
-		return false;
-	target[n] = '\0';
-	return true;
-}
-
-/*
- * Remove the PG_<version>_<catversion> directories of the tablespace
- * directory "dir", keeping "dir" itself.  Returns false if one remained.
- */
-static bool
-remove_tablespace_data(const char *dir)
-{
-	char	  **names = pgfnames(dir);
-	bool		ok = true;
-
-	if (names == NULL)
-		return true;			/* nothing to remove, or already gone */
-	for (char **np = names; *np != NULL; np++)
-	{
-		char		sub[MAXPGPATH];
-
-		if (strncmp(*np, "PG_", 3) != 0)
-			continue;
-		snprintf(sub, sizeof(sub), "%s/%s", dir, *np);
-		print_msg(VERBOSITY_NORMAL, _("  removing %s ...\n"), sub);
-		if (!rmtree(sub, true))
-		{
-			print_msg(VERBOSITY_NORMAL,
-					  _("warning: could not remove %s\n"), sub);
-			ok = false;
-		}
-	}
-	pgfnames_cleanup(names);
-	return ok;
-}
-
-/*
- * rmtree() does not follow symlinks, so the directories a base backup put
- * outside the data directory (tablespaces, --waldir) would stay populated
- * and make the next pg_basebackup refuse them as not empty.  Empty them,
- * leaving the directories themselves, which the user named.  Only content
- * of a recognizable shape is removed: PG_<version>_<catversion> in a
- * tablespace, a WAL directory (one holding archive_status).  Returns false
- * if something was left behind.
- */
-static bool
-remove_external_dirs(const char *pgdata)
-{
-	char		path[MAXPGPATH];
-	char		link[MAXPGPATH];
-	char		target[MAXPGPATH];
-	char	  **names;
-	bool		ok = true;
-
-	snprintf(path, sizeof(path), "%s/pg_tblspc", pgdata);
-	names = pgfnames(path);
-	for (char **np = names; np != NULL && *np != NULL; np++)
-	{
-		snprintf(link, sizeof(link), "%s/%s", path, *np);
-		if (!is_symlink(link))
-			continue;
-		if (!absolute_link_target(link, target, sizeof(target)))
-		{
-			print_msg(VERBOSITY_NORMAL,
-					  _("warning: cannot resolve tablespace link %s; "
-						"remove its directory manually\n"), link);
-			ok = false;
-			continue;
-		}
-		ok &= remove_tablespace_data(target);
-	}
-	if (names != NULL)
-		pgfnames_cleanup(names);
-
-	snprintf(link, sizeof(link), "%s/pg_wal", pgdata);
-	if (!is_symlink(link))
-		return ok;
-	if (!absolute_link_target(link, target, sizeof(target)))
-	{
-		print_msg(VERBOSITY_NORMAL,
-				  _("warning: cannot resolve the pg_wal link %s; remove "
-					"its directory manually\n"), link);
-		return false;
-	}
-
-	snprintf(path, sizeof(path), "%s/archive_status", target);
-	if (file_exists(path))
-	{
-		print_msg(VERBOSITY_NORMAL,
-				  _("  emptying WAL directory %s ...\n"), target);
-		if (rmtree(target, false))
-			return ok;
-		print_msg(VERBOSITY_NORMAL,
-				  _("warning: could not empty %s\n"), target);
-		return false;
-	}
-
-	/* a missing target is already clean; anything else is not ours */
-	if (file_exists(target))
-	{
-		print_msg(VERBOSITY_NORMAL,
-				  _("warning: %s does not look like a WAL directory; "
-					"not removing it\n"), target);
-		ok = false;
-	}
-	return ok;
 }
 
 /*
@@ -4157,98 +3901,6 @@ maybe_test_pause_before(const char *step_name)
 	unlink(resume_path);
 }
 
-/*
- * Print message to stdout and flush
- */
-static void
-print_msg(VerbosityLevelEnum level, const char *fmt,...)
-{
-	if (verbosity >= level)
-	{
-		va_list		argptr;
-
-		va_start(argptr, fmt);
-		vfprintf(stdout, fmt, argptr);
-		va_end(argptr);
-		fflush(stdout);
-	}
-}
-
-/*
- * PQexec() wrapper that logs the query text at VERBOSITY_DEBUG (-v -v)
- * before running it, and the resulting status/row count after -- a
- * drop-in replacement so every query this tool issues is traceable
- * without a separate print_msg() call at each site.  Callers still do
- * their own PQresultStatus()/die() handling on the result exactly as
- * with a plain PQexec() call.
- */
-static PGresult *
-debug_exec(PGconn *conn, const char *query)
-{
-	PGresult   *res;
-
-	print_msg(VERBOSITY_DEBUG, _("  > %s\n"), query);
-	res = PQexec(conn, query);
-	if (verbosity >= VERBOSITY_DEBUG)
-	{
-		if (PQresultStatus(res) == PGRES_TUPLES_OK)
-			print_msg(VERBOSITY_DEBUG, _("  < %s (%d row(s))\n"),
-					  PQresStatus(PQresultStatus(res)), PQntuples(res));
-		else
-			print_msg(VERBOSITY_DEBUG, _("  < %s\n"),
-					  PQresStatus(PQresultStatus(res)));
-	}
-
-	return res;
-}
-
-/*
- * Like debug_exec(), for a statement that carries a connection string and so
- * possibly a password: the debug trace names the statement but does not show
- * it.
- */
-static PGresult *
-debug_exec_sensitive(PGconn *conn, const char *query, const char *what)
-{
-	PGresult   *res;
-
-	print_msg(VERBOSITY_DEBUG, _("  > %s (statement not shown: it contains a "
-								 "connection string)\n"), what);
-	res = PQexec(conn, query);
-	if (verbosity >= VERBOSITY_DEBUG)
-		print_msg(VERBOSITY_DEBUG, _("  < %s\n"),
-				  PQresStatus(PQresultStatus(res)));
-	return res;
-}
-
-
-/*
- * Append str to buf as one shell word, so that a path or connection string
- * reaches the child process unchanged whatever characters it holds.  (libpq
- * escaping of a connection string is not shell escaping.)
- */
-static void
-append_shell_arg(PQExpBuffer buf, const char *str)
-{
-#ifndef WIN32
-	const char *p;
-
-	appendPQExpBufferChar(buf, '\'');
-	for (p = str; *p; p++)
-	{
-		if (*p == '\'')
-			appendPQExpBufferStr(buf, "'\\''");
-		else
-			appendPQExpBufferChar(buf, *p);
-	}
-	appendPQExpBufferChar(buf, '\'');
-#else
-	if (strchr(str, '"') != NULL)
-		die(_("a path or connection string containing a double quote cannot "
-			  "be passed to a child process on this platform\n"));
-	appendPQExpBuffer(buf, "\"%s\"", str);
-#endif
-}
 
 /*
  * Start pg_ctl with given argument(s) - used to start/stop postgres
@@ -4306,53 +3958,6 @@ validate_extra_basebackup_args(const char *args)
 			*p == '\n' || *p == '\r')
 			die(_("--extra-basebackup-args contains unsafe shell characters\n"));
 	}
-}
-
-/*
- * Parse optarg as a base-10 integer, dying with a message naming
- * opt_name if any part of it isn't numeric or the value doesn't fit in
- * an int -- shared by every --<option> that takes a bare integer
- * argument (--apply-delay, --stall-timeout, --max-wait).  Checking
- * errno for ERANGE alone isn't enough on platforms where long is wider
- * than int (strtol() only sets it when the value overflows long
- * itself): a value like 4294967296 fits in a 64-bit long without
- * ERANGE, but silently wraps to 0 when cast to int, e.g. turning
- * --max-wait=4294967296 into an accepted, effectively-unbounded wait.
- * Range constraints beyond "fits in an int" are the caller's own
- * concern.
- */
-static int
-parse_checked_int(const char *arg, const char *opt_name)
-{
-	char	   *endptr;
-	long		val;
-
-	errno = 0;
-	val = strtol(arg, &endptr, 10);
-	if (*endptr != '\0' || endptr == arg)
-		die(_("--%s requires an integer value\n"), opt_name);
-	if (errno == ERANGE || val < INT_MIN || val > INT_MAX)
-		die(_("--%s value is out of range\n"), opt_name);
-
-	return (int) val;
-}
-
-/*
- * Expand ~ in arg and verify the resulting path exists, dying with a
- * message naming file_label if it doesn't -- shared by every
- * --<option> that takes an existing config-file path
- * (--postgresql-conf, --hba-conf, --recovery-conf,
- * --postgresql-auto-conf).
- */
-static char *
-validated_existing_path(const char *arg, const char *file_label)
-{
-	char	   *path = expand_tilde(pg_strdup(arg));
-
-	if (path != NULL && !file_exists(path))
-		die(_("The specified %s file does not exist."), file_label);
-
-	return path;
 }
 
 /*
@@ -4449,41 +4054,6 @@ discard_inherited_manifest(const char *dir)
 	else if (errno != ENOENT)
 		die(_("could not remove \"%s\" copied from the source: %s\n"),
 			path, strerror(errno));
-}
-
-/*
- * Ensure path ends with a newline, appending one if it doesn't.  Used
- * after copying in a user-supplied config-file fragment that gets more
- * content appended after it later (postgresql.auto.conf, where
- * primary_conninfo is appended once recovery is configured) -- without
- * this, a fragment file missing its own trailing newline would merge
- * with whatever comes after it into one malformed setting.
- */
-static void
-ensure_trailing_newline(const char *path)
-{
-	int			fd;
-	off_t		size;
-	char		last = '\0';
-
-	fd = open(path, O_RDWR | PG_BINARY);
-	if (fd < 0)
-		die(_("could not open \"%s\": %s\n"), path, strerror(errno));
-
-	size = lseek(fd, 0, SEEK_END);
-	if (size < 0)
-		die(_("could not seek in \"%s\": %s\n"), path, strerror(errno));
-
-	if (size > 0)
-	{
-		if (lseek(fd, -1, SEEK_CUR) < 0 || read(fd, &last, 1) != 1)
-			die(_("could not read \"%s\": %s\n"), path, strerror(errno));
-
-		if (last != '\n' && write(fd, "\n", 1) != 1)
-			die(_("could not write to \"%s\": %s\n"), path, strerror(errno));
-	}
-
-	close(fd);
 }
 
 /*
@@ -7251,194 +6821,6 @@ validate_replication_set_input(char *replication_sets)
 	return ret;
 }
 
-static char *
-get_connstr_dbname(char *connstr)
-{
-	PQconninfoOption *conn_opts = NULL;
-	PQconninfoOption *conn_opt;
-	char	   *err_msg = NULL;
-	char	   *ret = NULL;
-
-	conn_opts = PQconninfoParse(connstr, &err_msg);
-	if (conn_opts == NULL)
-	{
-		die(_("Invalid connection string: %s\n"), err_msg);
-	}
-
-	for (conn_opt = conn_opts; conn_opt->keyword != NULL; conn_opt++)
-	{
-		if (strcmp(conn_opt->keyword, "dbname") == 0)
-		{
-			if (conn_opt->val != NULL && conn_opt->val[0] != '\0')
-				ret = pstrdup(conn_opt->val);
-			break;
-		}
-	}
-
-	PQconninfoFree(conn_opts);
-
-	return ret;
-}
-
-
-/*
- * Return connstr with secrets removed, or NULL if it cannot be parsed.
- *
- * The password is always removed and returned in *password_out (NULL if
- * none).  Other options libpq marks secret (dispchar '*', e.g. sslpassword)
- * or debug-only ('D') are removed only if drop_secrets is set; otherwise
- * *other_secret reports whether a '*' option is still present.
- */
-static char *
-filter_connstr(const char *connstr, bool drop_secrets, char **password_out,
-			   bool *other_secret)
-{
-	PQconninfoOption *opts = PQconninfoParse(connstr, NULL);
-	PQconninfoOption *opt;
-	const char **keywords;
-	const char **values;
-	char	   *ret;
-	int			n = 0;
-
-	*password_out = NULL;
-	if (other_secret)
-		*other_secret = false;
-	if (opts == NULL)
-		return NULL;
-
-	for (opt = opts; opt->keyword != NULL; opt++)
-		n++;
-	keywords = pg_malloc0((n + 1) * sizeof(*keywords));
-	values = pg_malloc0((n + 1) * sizeof(*values));
-
-	n = 0;
-	for (opt = opts; opt->keyword != NULL; opt++)
-	{
-		bool		secret = opt->dispchar != NULL && strchr(opt->dispchar, '*');
-		bool		debug = opt->dispchar != NULL && strchr(opt->dispchar, 'D');
-
-		if (opt->val == NULL || opt->val[0] == '\0')
-			continue;
-		if (strcmp(opt->keyword, "password") == 0)
-		{
-			*password_out = pg_strdup(opt->val);
-			continue;
-		}
-		if (secret && other_secret)
-			*other_secret = true;
-		if (drop_secrets && (secret || debug))
-			continue;
-		keywords[n] = opt->keyword;
-		values[n] = opt->val;
-		n++;
-	}
-
-	ret = PQconninfoParamsToConnstr(keywords, values);
-	pg_free(keywords);
-	pg_free(values);
-	PQconninfoFree(opts);
-	return ret;
-}
-
-/*
- * connstr without secrets, for messages.  Never returns NULL.
- */
-static char *
-redacted_connstr(const char *connstr)
-{
-	char	   *password;
-	char	   *ret = filter_connstr(connstr, true, &password, NULL);
-
-	pg_free(password);
-	return ret ? ret : pg_strdup("(unparseable connection string)");
-}
-
-/*
- * Build connection string from individual parameter.
- *
- * dbname can be specified in connstr parameter
- */
-char *
-get_connstr(char *connstr, char *dbname)
-{
-	char	   *ret;
-	int			argcount = 4;	/* dbname, host, user, port */
-	int			i;
-	const char **keywords;
-	const char **values;
-	PQconninfoOption *conn_opts = NULL;
-	PQconninfoOption *conn_opt;
-	char	   *err_msg = NULL;
-
-	/*
-	 * Merge the connection info inputs given in form of connection string and
-	 * options
-	 */
-	i = 0;
-	if (connstr &&
-		(strncmp(connstr, "postgresql://", 13) == 0 ||
-		 strncmp(connstr, "postgres://", 11) == 0 ||
-		 strchr(connstr, '=') != NULL))
-	{
-		conn_opts = PQconninfoParse(connstr, &err_msg);
-		if (conn_opts == NULL)
-		{
-			die(_("Invalid connection string: %s\n"), err_msg);
-		}
-
-		for (conn_opt = conn_opts; conn_opt->keyword != NULL; conn_opt++)
-		{
-			if (conn_opt->val != NULL && conn_opt->val[0] != '\0')
-				argcount++;
-		}
-
-		keywords = pg_malloc0((argcount + 1) * sizeof(*keywords));
-		values = pg_malloc0((argcount + 1) * sizeof(*values));
-
-		for (conn_opt = conn_opts; conn_opt->keyword != NULL; conn_opt++)
-		{
-			/* If db* parameters were provided, we'll fill them later. */
-			if (dbname && strcmp(conn_opt->keyword, "dbname") == 0)
-				continue;
-
-			if (conn_opt->val != NULL && conn_opt->val[0] != '\0')
-			{
-				keywords[i] = conn_opt->keyword;
-				values[i] = conn_opt->val;
-				i++;
-			}
-		}
-	}
-	else
-	{
-		keywords = pg_malloc0((argcount + 1) * sizeof(*keywords));
-		values = pg_malloc0((argcount + 1) * sizeof(*values));
-
-		/*
-		 * If connstr was provided but it's not in connection string format
-		 * and the dbname wasn't provided then connstr is actually dbname.
-		 */
-		if (connstr && !dbname)
-			dbname = connstr;
-	}
-
-	if (dbname)
-	{
-		keywords[i] = "dbname";
-		values[i] = dbname;
-		i++;
-	}
-
-	ret = PQconninfoParamsToConnstr(keywords, values);
-
-	/* Connection ok! */
-	pg_free(values);
-	pg_free(keywords);
-	if (conn_opts)
-		PQconninfoFree(conn_opts);
-
-	return ret;
-}
 
 
 /*
@@ -7543,127 +6925,6 @@ run_pg_resetwal(const char *data_dir)
 		die(_("pg_resetwal exited for an unknown reason (system() returned %d)"), ret);
 }
 
-/*
- * Write contents of recovery.conf or postgresql.auto.conf
- */
-static void
-WriteRecoveryConf(PQExpBuffer contents)
-{
-	char		filename[MAXPGPATH];
-	FILE	   *cf;
-
-	snprintf(filename, sizeof(filename), "%s/postgresql.auto.conf", data_dir);
-
-	cf = fopen(filename, "a");
-	if (cf == NULL)
-	{
-		die(_("%s: could not create file \"%s\": %s\n"), progname, filename, strerror(errno));
-	}
-
-	if (fwrite(contents->data, contents->len, 1, cf) != 1)
-	{
-		die(_("%s: could not write to file \"%s\": %s\n"),
-			progname, filename, strerror(errno));
-	}
-
-	fclose(cf);
-
-	{
-		snprintf(filename, sizeof(filename), "%s/standby.signal", data_dir);
-		cf = fopen(filename, "w");
-		if (cf == NULL)
-		{
-			die(_("%s: could not create file \"%s\": %s\n"), progname, filename, strerror(errno));
-		}
-
-		fclose(cf);
-	}
-}
-
-/*
- * Copy file to data
- */
-static void
-CopyConfFile(char *fromfile, char *tofile, bool append)
-{
-	char		filename[MAXPGPATH];
-
-	snprintf(filename, sizeof(filename), "%s/%s", data_dir, tofile);
-
-	print_msg(VERBOSITY_DEBUG, _("Copying \"%s\" to \"%s\".\n"),
-			  fromfile, filename);
-	copy_file(fromfile, filename, append);
-}
-
-
-/*
- * Convert PQconninfoOption array into conninfo string
- */
-static char *
-PQconninfoParamsToConnstr(const char *const *keywords, const char *const *values)
-{
-	PQExpBuffer retbuf = createPQExpBuffer();
-	char	   *ret;
-	int			i = 0;
-
-	for (i = 0; keywords[i] != NULL; i++)
-	{
-		if (i > 0)
-			appendPQExpBufferChar(retbuf, ' ');
-		appendPQExpBuffer(retbuf, "%s=", keywords[i]);
-		appendPQExpBufferConnstrValue(retbuf, values[i]);
-	}
-
-	ret = pg_strdup(retbuf->data);
-	destroyPQExpBuffer(retbuf);
-
-	return ret;
-}
-
-/*
- * Escape connection info value
- */
-static void
-appendPQExpBufferConnstrValue(PQExpBuffer buf, const char *str)
-{
-	const char *s;
-	bool		needquotes;
-
-	/*
-	 * If the string is one or more plain ASCII characters, no need to quote
-	 * it.  An empty string must default to needing quotes -- an unquoted
-	 * empty value doesn't parse as empty, it swallows the entire next
-	 * "keyword=value" token.
-	 */
-	needquotes = true;
-	for (s = str; *s; s++)
-	{
-		if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ||
-			  (*s >= '0' && *s <= '9') || *s == '_' || *s == '.'))
-		{
-			needquotes = true;
-			break;
-		}
-		needquotes = false;
-	}
-
-	if (needquotes)
-	{
-		appendPQExpBufferChar(buf, '\'');
-		while (*str)
-		{
-			/* ' and \ must be escaped by to \' and \\ */
-			if (*str == '\'' || *str == '\\')
-				appendPQExpBufferChar(buf, '\\');
-
-			appendPQExpBufferChar(buf, *str);
-			str++;
-		}
-		appendPQExpBufferChar(buf, '\'');
-	}
-	else
-		appendPQExpBufferStr(buf, str);
-}
 
 
 /*
@@ -7857,138 +7118,6 @@ wait_postmaster_shutdown(void)
 	}
 
 	print_msg(VERBOSITY_VERBOSE, "\n");
-}
-
-static bool
-file_exists(const char *path)
-{
-	struct stat statbuf;
-
-	if (stat(path, &statbuf) != 0)
-		return false;
-
-	return true;
-}
-
-/*
- * Replace a leading "~" or "~username" with that user's home directory,
- * in place.  Shell tilde expansion never happens for a quoted argument,
- * so a path like "~/n3.auto.conf" otherwise reaches file_exists()
- * literally and fails.  get_home_path() (port.h, already linked)
- * resolves "~"/"~/..." for the current user; getpwnam() handles
- * "~user"/"~user/...".
- */
-static char *
-expand_tilde(char *path)
-{
-	char	   *slash;
-	char		home[MAXPGPATH];
-	char	   *result;
-
-	if (path == NULL || path[0] != '~')
-		return path;
-
-	slash = strchr(path, '/');
-
-	if (slash == path + 1 || path[1] == '\0')
-	{
-		if (!get_home_path(home))
-			return path;
-	}
-	else
-	{
-		char		username[MAXPGPATH];
-		struct passwd *pw;
-		size_t		len = slash ? (size_t) (slash - (path + 1)) : strlen(path + 1);
-
-		if (len >= sizeof(username))
-			return path;
-		memcpy(username, path + 1, len);
-		username[len] = '\0';
-
-		pw = getpwnam(username);
-		if (pw == NULL)
-			return path;
-		strlcpy(home, pw->pw_dir, sizeof(home));
-	}
-
-	result = psprintf("%s%s", home, slash ? slash : "");
-	pg_free(path);
-	return result;
-}
-
-static bool
-is_pg_dir(const char *path)
-{
-	struct stat statbuf;
-	char		version_file[MAXPGPATH];
-
-	if (stat(path, &statbuf) != 0)
-		return false;
-
-	snprintf(version_file, MAXPGPATH, "%s/PG_VERSION", path);
-	if (stat(version_file, &statbuf) != 0 && errno == ENOENT)
-	{
-		return false;
-	}
-
-	return true;
-}
-
-/*
- * copy one file
- */
-static void
-copy_file(char *fromfile, char *tofile, bool append)
-{
-	char	   *buffer;
-	int			srcfd;
-	int			dstfd;
-	int			nbytes;
-
-#define COPY_BUF_SIZE (8 * BLCKSZ)
-
-	buffer = pg_malloc(COPY_BUF_SIZE);
-
-	/*
-	 * Open the files
-	 */
-	srcfd = open(fromfile, O_RDONLY | PG_BINARY, 0);
-	if (srcfd < 0)
-		die(_("could not open file \"%s\""), fromfile);
-
-	dstfd = open(tofile, O_RDWR | O_CREAT | (append ? O_APPEND : O_TRUNC) | PG_BINARY,
-				 S_IRUSR | S_IWUSR);
-	if (dstfd < 0)
-		die(_("could not create file \"%s\""), tofile);
-
-	/*
-	 * Do the data copying.
-	 */
-	for (;;)
-	{
-		nbytes = read(srcfd, buffer, COPY_BUF_SIZE);
-		if (nbytes < 0)
-			die(_("could not read file \"%s\""), fromfile);
-		if (nbytes == 0)
-			break;
-		errno = 0;
-		if ((int) write(dstfd, buffer, nbytes) != nbytes)
-		{
-			/* if write didn't set errno, assume problem is no disk space */
-			if (errno == 0)
-				errno = ENOSPC;
-			die(_("could not write to file \"%s\""), tofile);
-		}
-	}
-
-	if (close(dstfd))
-		die(_("could not close file \"%s\""), tofile);
-
-	/* we don't care about errors here */
-	close(srcfd);
-
-	pg_free(buffer);
 }
 
 
@@ -8194,4 +7323,56 @@ generate_restore_point_name(void)
 			 (unsigned int) tv.tv_sec, (unsigned int) tv.tv_usec,
 			 (unsigned int) getpid(), (unsigned long) random());
 	return rpn;
+}
+
+/*
+ * Copy file to data
+ */
+static void
+CopyConfFile(char *fromfile, char *tofile, bool append)
+{
+	char		filename[MAXPGPATH];
+
+	snprintf(filename, sizeof(filename), "%s/%s", data_dir, tofile);
+
+	print_msg(VERBOSITY_DEBUG, _("Copying \"%s\" to \"%s\".\n"),
+			  fromfile, filename);
+	copy_file(fromfile, filename, append);
+}
+
+/*
+ * Write contents of recovery.conf or postgresql.auto.conf
+ */
+static void
+WriteRecoveryConf(PQExpBuffer contents)
+{
+	char		filename[MAXPGPATH];
+	FILE	   *cf;
+
+	snprintf(filename, sizeof(filename), "%s/postgresql.auto.conf", data_dir);
+
+	cf = fopen(filename, "a");
+	if (cf == NULL)
+	{
+		die(_("%s: could not create file \"%s\": %s\n"), progname, filename, strerror(errno));
+	}
+
+	if (fwrite(contents->data, contents->len, 1, cf) != 1)
+	{
+		die(_("%s: could not write to file \"%s\": %s\n"),
+			progname, filename, strerror(errno));
+	}
+
+	fclose(cf);
+
+	{
+		snprintf(filename, sizeof(filename), "%s/standby.signal", data_dir);
+		cf = fopen(filename, "w");
+		if (cf == NULL)
+		{
+			die(_("%s: could not create file \"%s\": %s\n"), progname, filename, strerror(errno));
+		}
+
+		fclose(cf);
+	}
 }
