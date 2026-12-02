@@ -34,6 +34,8 @@ our @EXPORT_OK = qw(
     poll_query_until
     sync_nodes
     apply_worker_pid
+    track_child
+    track_datadir
 );
 
 # Test configuration
@@ -697,8 +699,44 @@ sub apply_worker_pid {
     return '';
 }
 
+# Background children (process-group leaders) and extra postmasters a test
+# started itself, so the END block can stop them when the test leaves early
+# (BAIL_OUT, die).  Without it a surviving child or node keeps its port and
+# makes the next test in the run fail.
+my $OWNER_PID = $$;
+my @tracked_children;
+my @tracked_datadirs;
+
+sub track_child   { push @tracked_children, @_; return; }
+sub track_datadir { push @tracked_datadirs, @_; return; }
+
+sub _stop_tracked {
+    return unless $$ == $OWNER_PID;
+
+    # kill(0, ...) is true only while the group still has members, so a child
+    # the test already reaped is left alone.
+    for my $pid (@tracked_children) {
+        next unless kill(0, -$pid);
+        kill('TERM', -$pid);
+    }
+    for (1 .. 20) {
+        last unless grep { kill(0, -$_) } @tracked_children;
+        usleep(250_000);
+    }
+    for my $pid (@tracked_children) {
+        next unless kill(0, -$pid);
+        kill('KILL', -$pid);
+        waitpid($pid, 0);
+    }
+    for my $dir (@tracked_datadirs) {
+        next unless -f "$dir/postmaster.pid";
+        system("$PG_BIN/pg_ctl -D '$dir' -m immediate -w stop >/dev/null 2>&1");
+    }
+}
+
 # Ensure cleanup on module destruction
 END {
+    _stop_tracked();
     destroy_cluster() if $nodes_created;
 }
 
